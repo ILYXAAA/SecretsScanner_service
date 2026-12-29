@@ -5,7 +5,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 from requests_ntlm import HttpNtlmAuth
 # from requests_negotiate_sspi import HttpNegotiateAuth
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 import io
 import shutil
 import yaml
@@ -129,7 +129,8 @@ async def download_repo(repo_url, commit_id, extract_path, worker_instance=None,
         extracted_path, status, scanned_commit = await download_devzone_repo(
             repo_url, devzone_ref_type, ref_value, extract_path, worker_instance
         )
-        if not scanned_commit:
+        # Для тега/ветки неизвестный SHA остаётся None: имя ref за хэш не выдаём
+        if not scanned_commit and ref_type.lower() == "commit":
             scanned_commit = commit_id
     elif HubType and HubType.lower() == "azure":
         extracted_path, status = await download_repo_azure(repo_url, commit_id, extract_path)
@@ -594,6 +595,54 @@ def parse_devzone_url(repo_url):
     return project_path
 
 
+def _normalize_git_remote(url: str) -> str:
+    """Путь репозитория из git URL (https/ssh/scp-формат) без хоста, учётных данных и .git."""
+    url = (url or "").strip()
+    if "://" in url:
+        path = urlparse(url).path
+    elif ":" in url:
+        path = url.split(":", 1)[1]
+    else:
+        path = url
+    path = unquote(path).strip("/").lower()
+    return path[:-4] if path.endswith(".git") else path
+
+
+def extract_build_commit(actions, project_path: str):
+    """
+    SHA собранного репозитория из actions билда Jenkins.
+
+    В pipeline может быть несколько BuildData (репозиторий Jenkinsfile, shared library),
+    поэтому берём запись, у которой remoteUrls соответствует project_path.
+    Если такой нет, но BuildData единственная - берём её. Иначе None.
+    """
+    builds = []
+    for action in actions or []:
+        if action and action.get("_class") == "hudson.plugins.git.util.BuildData":
+            sha = (action.get("lastBuiltRevision") or {}).get("SHA1")
+            remotes = [_normalize_git_remote(u) for u in action.get("remoteUrls") or []]
+            builds.append((sha, remotes))
+
+    target = _normalize_git_remote(project_path)
+    exact = [b for b in builds if any(r in (target, f"devzone/{target}") for r in b[1])]
+    matched = exact or [b for b in builds if any(r.endswith(f"/{target}") for r in b[1])]
+    if not matched and len(builds) == 1:
+        logger.warning(
+            f"[DOWNLOAD_DEVZONE] remoteUrls {builds[0][1]} не совпадает с '{target}', "
+            f"но BuildData единственная - используем её"
+        )
+        matched = builds
+
+    shas = {sha for sha, _ in matched if sha}
+    if len(shas) == 1:
+        return shas.pop()
+    logger.warning(
+        f"[DOWNLOAD_DEVZONE] Не удалось определить SHA коммита для '{target}': "
+        f"BuildData={len(builds)}, подходящих={len(matched)}, разных SHA={len(shas)}"
+    )
+    return None
+
+
 async def check_ref_and_resolve_devzone(repo_url: str, ref_type: str, ref: str):
     """
     Проверка ref для DevZone репозитория.
@@ -677,11 +726,16 @@ async def download_devzone_repo(repo_url, ref_type, ref_value, extract_path, wor
         }
 
 
-        # -1. Проверяем последний успешный билд - может уже есть нужный артефакт
-        logger.info("[DOWNLOAD_DEVZONE] Проверяю последний билд...")
+        # -1. Проверяем последний успешный билд - может уже есть нужный артефакт.
+        # Ветка могла сдвинуться после того билда, поэтому для веток всегда запускаем новый.
+        reuse_last_build = ref_type.lower() != "branch"
+        if reuse_last_build:
+            logger.info("[DOWNLOAD_DEVZONE] Проверяю последний билд...")
+        else:
+            logger.info("[DOWNLOAD_DEVZONE] Ветка: последний билд не переиспользуем")
         try:
-            r = session.get(jenkins_job_url + "lastSuccessfulBuild/api/json")
-            if r.status_code == 200:
+            r = session.get(jenkins_job_url + "lastSuccessfulBuild/api/json") if reuse_last_build else None
+            if r is not None and r.status_code == 200:
                 last_build = r.json()
                 last_build_number = last_build.get("number")
                 
@@ -702,14 +756,9 @@ async def download_devzone_repo(repo_url, ref_type, ref_value, extract_path, wor
                     build_number = last_build_number
                     
                     # Получаем коммит из этого билда
-                    commit_sha = None
-                    for action in actions:
-                        if action.get("_class") == "hudson.plugins.git.util.BuildData":
-                            last_built_revision = action.get("lastBuiltRevision", {})
-                            commit_sha = last_built_revision.get("SHA1")
-                            if commit_sha:
-                                logger.info(f"[DOWNLOAD_DEVZONE] Коммит из билда: {commit_sha}")
-                                break
+                    commit_sha = extract_build_commit(actions, project_path)
+                    if commit_sha:
+                        logger.info(f"[DOWNLOAD_DEVZONE] Коммит из билда: {commit_sha}")
                     
                     # Переходим сразу к скачиванию артефакта (пропускаем запуск нового билда)
                     # Используем goto-like подход через переменную
@@ -865,6 +914,8 @@ async def download_devzone_repo(repo_url, ref_type, ref_value, extract_path, wor
                     continue
             
             # Проверяем результат билда
+            # Сбрасываем build_data: в ней мог остаться предыдущий билд из проверки занятости джобы
+            build_data = {}
             try:
                 r = session.get(f"{jenkins_job_url}{build_number}/api/json", timeout=10)
                 r.raise_for_status()
@@ -881,17 +932,9 @@ async def download_devzone_repo(repo_url, ref_type, ref_value, extract_path, wor
             commit_sha = None
             try:
                 # В build_data уже есть информация о билде
-                actions = build_data.get("actions", [])
-                for action in actions:
-                    if action.get("_class") == "hudson.plugins.git.util.BuildData":
-                        last_built_revision = action.get("lastBuiltRevision", {})
-                        commit_sha = last_built_revision.get("SHA1")
-                        if commit_sha:
-                            logger.info(f"[DOWNLOAD_DEVZONE] Скачанный коммит: {commit_sha}")
-                            break
-                
-                if not commit_sha:
-                    logger.warning("[DOWNLOAD_DEVZONE] Не удалось определить SHA коммита")
+                commit_sha = extract_build_commit(build_data.get("actions", []), project_path)
+                if commit_sha:
+                    logger.info(f"[DOWNLOAD_DEVZONE] Скачанный коммит: {commit_sha}")
             except Exception as e:
                 logger.warning(f"[DOWNLOAD_DEVZONE] Ошибка получения SHA коммита: {e}")
         

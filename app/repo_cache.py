@@ -1,5 +1,7 @@
 """
 Кэш скачанных репозиториев. Хранение 7 дней по ключу {md5(repo_url)}_{short_commit}.
+Для DevZone ключ {md5(repo_url)}_{хэш(ref_type, ref)}, рядом с папкой лежит файл с SHA коммита.
+Ветки DevZone не кэшируются: до скачивания неизвестно, сдвинулась ли ветка.
 Используется только для сканов по URL (не для local_scan ZIP).
 """
 import hashlib
@@ -20,6 +22,7 @@ _REPO_CACHE_DIR = os.path.join(
 CACHE_RETENTION_DAYS = 7
 LAST_USED_FILENAME = ".last_used"
 LOCK_SUFFIX = ".lock"
+COMMIT_SUFFIX = ".commit"
 
 
 def get_cache_dir():
@@ -89,10 +92,28 @@ def get_short_commit(task: dict) -> str:
     return _sanitize_cache_segment(value)
 
 
+def is_devzone_task(task: dict) -> bool:
+    return "devzone.local" in (task.get("repo_url") or "").lower()
+
+
+def is_cacheable(task: dict) -> bool:
+    """Ветки DevZone не кэшируем: по имени ветки нельзя понять, что в кэше актуальный код."""
+    return not (is_devzone_task(task) and (task.get("ref_type") or "").lower() == "branch")
+
+
+def _get_ref_hash(task: dict) -> str:
+    """16 hex-символов от ref_type и полного ref (коротко из-за лимита длины пути в Windows)."""
+    ref_type = (task.get("ref_type") or "").lower()
+    ref = task.get("ref") or task.get("commit") or ""
+    return hashlib.sha256(f"{ref_type}:{ref}".encode("utf-8")).hexdigest()[:16]
+
+
 def get_cache_key(task: dict) -> str:
-    """Ключ кэша: {md5(normalized_repo_url)}_{short_commit}."""
+    """Ключ кэша: {md5(normalized_repo_url)}_{short_commit}, для DevZone - хэш от ref_type и полного ref."""
     repo_url = task.get("repo_url") or ""
     url_hash = get_repo_url_hash(repo_url)
+    if is_devzone_task(task):
+        return f"{url_hash}_{_get_ref_hash(task)}"
     short_commit = get_short_commit(task)
     return f"{url_hash}_{short_commit}"
 
@@ -102,6 +123,8 @@ def describe_cache_key(task: dict) -> str:
     repo_url = task.get("repo_url") or ""
     repo_end = get_repo_end(repo_url)
     url_hash = get_repo_url_hash(repo_url)
+    if is_devzone_task(task):
+        return f"{repo_end}#{url_hash[:8]}_{task.get('ref_type')}:{task.get('ref')}"
     short_commit = get_short_commit(task)
     return f"{repo_end}#{url_hash[:8]}_{short_commit}"
 
@@ -114,6 +137,23 @@ def get_cache_path(cache_key: str) -> str:
 def get_lock_path(cache_key: str) -> str:
     """Путь к файлу блокировки для данного ключа кэша."""
     return os.path.join(_REPO_CACHE_DIR, cache_key + LOCK_SUFFIX)
+
+
+def read_cached_commit(cache_path: str):
+    """SHA коммита, сохранённый вместе с записью кэша, или None."""
+    try:
+        with open(cache_path + COMMIT_SUFFIX, "r", encoding="utf-8") as f:
+            commit = f.read().strip()
+    except OSError:
+        return None
+    return commit if re.fullmatch(r"[0-9a-fA-F]{7,40}", commit) else None
+
+
+def write_cached_commit(cache_path: str, commit: str) -> None:
+    """Сохраняет SHA рядом с папкой кэша (не внутри, чтобы файл не попал в сканирование)."""
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    with open(cache_path + COMMIT_SUFFIX, "w", encoding="utf-8") as f:
+        f.write(commit)
 
 
 def _last_used_path(cache_path: str) -> str:
@@ -239,6 +279,8 @@ def cleanup_old_entries() -> int:
         if t < cutoff:
             try:
                 shutil.rmtree(path)
+                if os.path.isfile(path + COMMIT_SUFFIX):
+                    os.remove(path + COMMIT_SUFFIX)
                 removed += 1
                 logger.info(f"Удалена устаревшая запись кэша: {path}")
             except OSError as e:

@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+import shutil
 import signal
 import logging
 import asyncio
@@ -23,6 +24,10 @@ from app.repo_utils import download_repo, delete_dir, fix_zip_filenames
 from app.repo_cache import (
     get_cache_key,
     describe_cache_key,
+    is_devzone_task,
+    is_cacheable,
+    read_cached_commit,
+    write_cached_commit,
     get_cache_path,
     get_lock_path,
     is_cache_valid,
@@ -267,6 +272,30 @@ class Worker:
         except Exception as e:
             self.logger.warning(f"Ошибка удаления временной папки '{temp_dir}': {e}")
 
+    def _set_scanned_commit(self, task: dict, commit: str):
+        """Записывает реальный SHA в задачу (в Redis и локально)."""
+        self.logger.info(
+            f"Обновляю commit в задаче: '{(task.get('commit') or '')[:8]}..' -> '{commit[:8]}..' ('{task['task_id']}')"
+        )
+        remote = self.redis_client.get_task(task["task_id"]) or task
+        result = self.update_task_status_as_worker(
+            task["task_id"],
+            remote.get("status", "downloading"),
+            commit=commit,
+        )
+        if result == "terminal":
+            raise TaskRevokedError(f"Задача '{task['task_id']}' больше не активна")
+        task["commit"] = commit
+        if is_devzone_task(task):
+            task["scanned_commit"] = commit
+
+    @staticmethod
+    def get_report_commit(task: dict, request_data: dict):
+        """Commit для callback. Для DevZone только реальный SHA, None - если он неизвестен."""
+        if is_devzone_task(task) and task.get("task_type") in ("scan", "forbidden_check"):
+            return task.get("scanned_commit")
+        return task.get("commit", request_data.get("Ref", "local"))
+
     async def download_repository(self, task: dict) -> tuple[str, str, str]:
         """Download repository for regular scan. Returns (repo_path, temp_dir, status). Uses repo cache (7 days)."""
         temp_dir = None
@@ -282,9 +311,19 @@ class Worker:
             cache_path = get_cache_path(cache_key)
             cache_desc = describe_cache_key(task)
             
+            is_devzone = is_devzone_task(task)
+            use_cache = is_cacheable(task)
+            # SHA этого запуска: при retry в задаче мог остаться commit прошлой попытки
+            task.pop("scanned_commit", None)
+
             # Проверка кэша: если есть актуальная запись — используем её
-            if is_cache_valid(cache_path):
+            # (для DevZone только вместе с сохранённым SHA)
+            cached_commit = read_cached_commit(cache_path) if is_devzone and use_cache else None
+            if use_cache and is_cache_valid(cache_path) and (cached_commit or not is_devzone):
                 touch_cache_used(cache_path)
+                if cached_commit:
+                    self._set_scanned_commit(task, cached_commit)
+                    commit = cached_commit
                 self.logger.info(
                     f"Кэш репозитория ({cache_desc}), repo_url='{repo_url}', "
                     f"commit='{(commit or '')[:8]}..', path='{cache_path}', "
@@ -292,7 +331,6 @@ class Worker:
                 )
                 return cache_path, None, "Success"
             
-            is_devzone = "devzone.local" in repo_url.lower()
             if is_devzone:
                 self.logger.info(f"Скачиваю DevZone репозиторий '{repo_url}' -> '{ref_type}':'{ref}'... ('{task['task_id']}')")
             else:
@@ -329,25 +367,24 @@ class Worker:
             
             # Обновляем commit в задаче, если получили актуальное значение
             if scanned_commit:
-                self.logger.info(f"Обновляю commit в задаче: '{commit[:8]}..' -> '{scanned_commit[:8]}..' ('{task['task_id']}')")
-                remote = self.redis_client.get_task(task["task_id"]) or task
-                current_status = remote.get("status", "downloading")
-                result = self.update_task_status_as_worker(
-                    task["task_id"],
-                    current_status,
-                    commit=scanned_commit,
-                )
-                if result == "terminal":
-                    raise TaskRevokedError(f"Задача '{task['task_id']}' больше не активна")
-                task["commit"] = scanned_commit
+                self._set_scanned_commit(task, scanned_commit)
                 cache_key = get_cache_key(task)
                 cache_path = get_cache_path(cache_key)
                 cache_desc = describe_cache_key(task)
             
+            # Ветки DevZone и ref с неизвестным SHA в кэш не кладём
+            if not use_cache or (is_devzone and not scanned_commit):
+                self.logger.info(f"Репозиторий скачан успешно в '{extracted_path}', без кэша ('{task['task_id']}')")
+                return extracted_path, temp_dir, "Success"
+
             # Кладём в кэш под блокировкой (другой воркер мог уже заполнить)
             try:
                 with acquire_lock(get_lock_path(cache_key)):
-                    if is_cache_valid(cache_path):
+                    cached_commit = read_cached_commit(cache_path) if is_devzone else None
+                    if is_cache_valid(cache_path) and (cached_commit or not is_devzone):
+                        if cached_commit and cached_commit != scanned_commit:
+                            # Сканируем содержимое кэша, значит и SHA должен быть его
+                            self._set_scanned_commit(task, cached_commit)
                         self.cleanup_temp_directory(temp_dir)
                         touch_cache_used(cache_path)
                         self.logger.info(
@@ -356,6 +393,15 @@ class Worker:
                             f"заполнен другим воркером ('{task['task_id']}')"
                         )
                         return cache_path, None, "Success"
+                    if is_devzone:
+                        # Тег могли передвинуть: не смешиваем новые файлы с устаревшей записью
+                        if os.path.isdir(cache_path):
+                            try:
+                                shutil.rmtree(cache_path)
+                            except OSError as e:
+                                self.logger.warning(f"Не удалось очистить кэш '{cache_path}': {e}, используем временную папку")
+                                return extracted_path, temp_dir, "Success"
+                        write_cached_commit(cache_path, scanned_commit)
                     if move_extracted_to_cache(extracted_path, cache_path):
                         self.cleanup_temp_directory(temp_dir)
                         temp_dir = None
@@ -735,7 +781,7 @@ class Worker:
                     "TaskType": task_type,
                     "ProjectName": project_name,
                     "ProjectRepoUrl": request_data["RepoUrl"],
-                    "RepoCommit": task.get("commit", request_data.get("Ref", "local")),
+                    "RepoCommit": self.get_report_commit(task, request_data),
                     "Passed": results["summary"]["passed"],
                     "Results": results,
                 }
@@ -778,7 +824,7 @@ class Worker:
                 "Message": "Scanned Successfully",
                 "ProjectName": project_name,
                 "ProjectRepoUrl": request_data["RepoUrl"],
-                "RepoCommit": task.get("commit", request_data.get("Ref", "local")),
+                "RepoCommit": self.get_report_commit(task, request_data),
                 "Results": scan_data["results"],
                 "FilesExcluded": scan_data["files_excluded"],
                 "AllFiles": scan_data["all_files_count"],
